@@ -36,6 +36,11 @@ final class KeyboardEventTap {
         context.interpreter.withLock { $0.currentApplicationShortcutEnabled = enabled }
     }
 
+    /// Reports that the switcher is on screen for a session.
+    func sessionDidOpen(_ sessionID: Int) {
+        context.interpreter.withLock { $0.sessionDidOpen(sessionID) }
+    }
+
     /// Reports a session that ended without a keyboard event.
     func endSession(_ sessionID: Int) {
         context.interpreter.withLock { $0.endSession(sessionID) }
@@ -89,6 +94,7 @@ final class KeyboardEventTap {
         }
 
         CGEvent.tapEnable(tap: installation.port, enable: true)
+        context.reconcileMissedEvents()
     }
 
     /// Starts the thread that services the tap and returns its run loop.
@@ -137,8 +143,8 @@ private final class KeyboardEventTapContext: @unchecked Sendable {
                 CGEvent.tapEnable(tap: port, enable: true)
             }
 
-            let optionIsDown = CGEventSource.flagsState(.combinedSessionState).contains(.maskAlternate)
-            response = interpreter.withLock { $0.eventsWereMissed(optionIsDown: optionIsDown) }
+            reconcileMissedEvents()
+            return false
         case .flagsChanged:
             let modifiers = KeyboardShortcutModifiers(event.flags)
             response = interpreter.withLock { $0.modifiersChanged(modifiers) }
@@ -150,6 +156,17 @@ private final class KeyboardEventTapContext: @unchecked Sendable {
             return false
         }
 
+        deliver(response)
+        return response.swallowsEvent
+    }
+
+    /// Catches up with an Option release that happened while the tap was off.
+    func reconcileMissedEvents() {
+        let optionIsDown = CGEventSource.flagsState(.combinedSessionState).contains(.maskAlternate)
+        deliver(interpreter.withLock { $0.eventsWereMissed(optionIsDown: optionIsDown) })
+    }
+
+    private func deliver(_ response: KeyboardShortcutInterpreter.Response) {
         if let command = response.command {
             // The main queue is first in, first out, so a release can never
             // overtake the cycle key before it.
@@ -159,8 +176,6 @@ private final class KeyboardEventTapContext: @unchecked Sendable {
                 }
             }
         }
-
-        return response.swallowsEvent
     }
 }
 

@@ -45,6 +45,28 @@ struct WindowPreviewCacheTests {
         #expect(cache.preview(for: window(id: 1)) == "new")
     }
 
+    @Test("a slow old capture does not replace a newer one")
+    func ignoresOlderCapture() {
+        var cache = WindowPreviewCache<String>()
+        cache.store("new", for: window(id: 1), capturedAt: start + .seconds(1))
+
+        cache.store("old", for: window(id: 1), capturedAt: start)
+
+        #expect(cache.preview(for: window(id: 1)) == "new")
+    }
+
+    @Test("forgets a window that can no longer be captured")
+    func removesOneWindow() {
+        var cache = WindowPreviewCache<String>()
+        cache.store("one", for: window(id: 1), capturedAt: start)
+        cache.store("two", for: window(id: 2), capturedAt: start)
+
+        cache.remove(for: window(id: 1))
+
+        #expect(cache.preview(for: window(id: 1)) == nil)
+        #expect(cache.preview(for: window(id: 2)) == "two")
+    }
+
     @Test("never shows one application's preview for another that got the same window id")
     func ignoresPreviewOfRecycledWindowID() {
         var cache = WindowPreviewCache<String>()

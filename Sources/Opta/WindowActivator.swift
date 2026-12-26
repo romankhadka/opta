@@ -70,12 +70,17 @@ private struct AccessibilityWindowFinder {
 
     private let logger = Logger.opta(category: "activation")
 
+    static func application(processIdentifier: pid_t) -> AXUIElement {
+        let application = AXUIElementCreateApplication(processIdentifier)
+        AXUIElementSetMessagingTimeout(application, accessibilityMessagingTimeout)
+        return application
+    }
+
     func window(matching window: WindowSnapshot) -> AXUIElement? {
         let measurement = PerformanceMetrics.begin("WindowMatch")
         defer { PerformanceMetrics.end(measurement) }
 
-        let application = AXUIElementCreateApplication(pid_t(window.processIdentifier))
-        AXUIElementSetMessagingTimeout(application, Self.accessibilityMessagingTimeout)
+        let application = Self.application(processIdentifier: pid_t(window.processIdentifier))
         guard let match = findWindow(matching: window, in: application) else {
             // Error messages persist in the system log, so the title, which
             // can name a document or a conversation, stays private.
@@ -320,7 +325,7 @@ private final class SystemWindowActivationPerformer: @MainActor WindowActivation
             return
         }
 
-        let application = AXUIElementCreateApplication(processIdentifier)
+        let application = AccessibilityWindowFinder.application(processIdentifier: processIdentifier)
         AXUIElementSetAttributeValue(application, kAXMainWindowAttribute as CFString, accessibilityWindow)
         AXUIElementSetAttributeValue(application, kAXFocusedWindowAttribute as CFString, accessibilityWindow)
     }

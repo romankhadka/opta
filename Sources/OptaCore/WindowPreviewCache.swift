@@ -46,11 +46,24 @@ public struct WindowPreviewCache<Preview> {
         for window: WindowSnapshot,
         capturedAt: ContinuousClock.Instant
     ) {
+        // A slow capture from the last session can land after a newer one.
+        if let entry = entries[window.id],
+           entry.processIdentifier == window.processIdentifier,
+           entry.capturedAt > capturedAt {
+            return
+        }
+
         entries[window.id] = Entry(
             processIdentifier: window.processIdentifier,
             preview: preview,
             capturedAt: capturedAt
         )
+    }
+
+    /// Drops the preview of a window that can no longer be captured, so an old
+    /// one does not stay on screen for as long as the user keeps switching.
+    public mutating func remove(for window: WindowSnapshot) {
+        entries[window.id] = nil
     }
 
     /// The windows without a current preview, in the order to capture them:

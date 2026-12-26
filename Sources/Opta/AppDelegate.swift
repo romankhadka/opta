@@ -176,6 +176,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func handle(_ command: KeyboardShortcutCommand, sessionID: Int) {
+        // A command can still be queued when the tap is torn down. No key
+        // could close the switcher it would open.
+        guard keyboardEventTap?.isRunning == true else {
+            return
+        }
+
         keyboardSessionID = sessionID
 
         switch command {
@@ -261,6 +267,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.commitSelection()
             }
         )
+        keyboardEventTap?.sessionDidOpen(keyboardSessionID)
     }
 
     private func select(windowID: UInt32) {

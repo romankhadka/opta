@@ -146,6 +146,33 @@ struct KeyboardShortcutInterpreterTests {
         #expect(interpreter.modifiersChanged([]).command == .commit)
     }
 
+    @Test("Escape and Shift work in a switcher that reopened after a click")
+    mutating func reopenedSessionTakesKeys() {
+        let press = interpreter.keyPressed(keyCode: Self.tab, modifiers: .option)
+        interpreter.endSession(press.sessionID)
+
+        interpreter.sessionDidOpen(press.sessionID)
+
+        #expect(
+            interpreter.modifiersChanged([.option, .shift]).command == .cycleActiveSession(.backward)
+        )
+        #expect(interpreter.keyPressed(keyCode: Self.escape, modifiers: .option).command == .cancel)
+    }
+
+    @Test("a late opening does not revive a session a key already closed", arguments: [true, false])
+    mutating func lateOpeningKeepsSessionClosed(closesWithEscape: Bool) {
+        let press = interpreter.keyPressed(keyCode: Self.tab, modifiers: .option)
+        if closesWithEscape {
+            _ = interpreter.keyPressed(keyCode: Self.escape, modifiers: .option)
+        } else {
+            _ = interpreter.modifiersChanged([])
+        }
+
+        interpreter.sessionDidOpen(press.sessionID)
+
+        #expect(!interpreter.keyPressed(keyCode: Self.escape, modifiers: []).swallowsEvent)
+    }
+
     @Test("commits when Option was released while the tap was off")
     mutating func commitsReleaseMissedByTheTap() {
         _ = interpreter.keyPressed(keyCode: Self.tab, modifiers: .option)

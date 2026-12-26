@@ -67,7 +67,8 @@ final class WindowPreviewProvider {
     }
 
     /// Captures the session's windows that have no current preview and calls
-    /// `onPreview` after each one lands, so a tile never waits for the others.
+    /// `onPreview` after each tile changes, so none waits for the others. A
+    /// window that cannot be captured goes back to its icon.
     ///
     /// Cancelling stops new captures. The few already running still finish and
     /// are kept: their content is current, and the next session needs it.
@@ -80,11 +81,22 @@ final class WindowPreviewProvider {
 
         pruneCaches(keeping: session)
         let windows = previewCache.windowsToCapture(in: session, now: .now)
-        guard !windows.isEmpty,
-              let shareableContent = try? await SCShareableContent.excludingDesktopWindows(
-                  true,
-                  onScreenWindowsOnly: true
-              ) else {
+        guard !windows.isEmpty else {
+            return
+        }
+
+        let shareableContent = try? await SCShareableContent.excludingDesktopWindows(
+            true,
+            onScreenWindowsOnly: true
+        )
+        // A newer refresh may own the window map by now.
+        guard !Task.isCancelled else {
+            return
+        }
+
+        guard let shareableContent else {
+            windows.forEach { previewCache.remove(for: $0) }
+            onPreview()
             return
         }
 
@@ -105,7 +117,8 @@ final class WindowPreviewProvider {
 
     private func captureWindows(from queue: CaptureQueue, onPreview: @MainActor @Sendable () -> Void) async {
         while !Task.isCancelled, let window = queue.next() {
-            if await capture(window), !Task.isCancelled {
+            await capture(window)
+            if !Task.isCancelled {
                 onPreview()
             }
         }
@@ -120,15 +133,18 @@ final class WindowPreviewProvider {
         }
     }
 
-    private func capture(_ window: WindowSnapshot) async -> Bool {
+    private func capture(_ window: WindowSnapshot) async {
         let capturedAt = ContinuousClock.now
         guard let shareableWindow = shareableWindowsByID[CGWindowID(window.id)],
               let preview = try? await capturePreview(for: shareableWindow) else {
-            return false
+            // After a cancellation the failure says nothing about the window.
+            if !Task.isCancelled {
+                previewCache.remove(for: window)
+            }
+            return
         }
 
         previewCache.store(preview, for: window, capturedAt: capturedAt)
-        return true
     }
 
     private func capturePreview(for window: SCWindow) async throws -> NSImage? {

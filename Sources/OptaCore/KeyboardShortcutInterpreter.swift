@@ -107,6 +107,18 @@ public struct KeyboardShortcutInterpreter: Sendable {
         optionIsDown ? passing(nil) : optionReleased()
     }
 
+    /// Reports that the switcher is on screen for a session. A cycle key can
+    /// still be on its way to the main thread when a click or an empty window
+    /// list ends its session there, and then opens the switcher again. Escape
+    /// and Shift have to work in it, unless a key closed the session already.
+    public mutating func sessionDidOpen(_ openedSessionID: Int) {
+        guard openedSessionID == sessionID, cycledDuringOptionHold else {
+            return
+        }
+
+        sessionIsActive = true
+    }
+
     /// Reports that a session ended without a keyboard event: the user clicked
     /// a tile, or there was no window to show. A report for an older session
     /// arrives late and must not close the one opened since.
