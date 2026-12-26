@@ -10,7 +10,32 @@ struct WindowActivationPlanTests {
 
         WindowActivationPlan.activate(using: performer)
 
-        #expect(performer.steps == [.bringWindowToFront, .raiseWindow])
+        #expect(performer.steps == [.bringWindowToFront, .raiseFrontedWindow])
+    }
+
+    @Test("asks nothing of the application before the window server fronts the window")
+    func frontsBeforeLocatingTheWindow() {
+        let performer = RecordingWindowActivationPerformer(
+            windowServerIsAvailable: true,
+            windowIsLocatable: false
+        )
+
+        WindowActivationPlan.activate(using: performer)
+
+        #expect(performer.steps.first == .bringWindowToFront)
+        #expect(!performer.steps.contains(.locateWindow))
+    }
+
+    @Test("activates only the application when neither path finds the window")
+    func activatesApplicationWithoutAMatch() {
+        let performer = RecordingWindowActivationPerformer(
+            windowServerIsAvailable: false,
+            windowIsLocatable: false
+        )
+
+        WindowActivationPlan.activate(using: performer)
+
+        #expect(performer.steps == [.bringWindowToFront, .locateWindow, .activateApplication])
     }
 
     @Test("does not activate the application when the window server fronted the window")
@@ -58,21 +83,34 @@ struct WindowActivationPlanTests {
 private final class RecordingWindowActivationPerformer: WindowActivationPerforming {
     enum Step {
         case bringWindowToFront
+        case raiseFrontedWindow
+        case locateWindow
         case raiseWindow
         case focusWindow
         case activateApplication
     }
 
     private let windowServerIsAvailable: Bool
+    private let windowIsLocatable: Bool
     private(set) var steps: [Step] = []
 
-    init(windowServerIsAvailable: Bool) {
+    init(windowServerIsAvailable: Bool, windowIsLocatable: Bool = true) {
         self.windowServerIsAvailable = windowServerIsAvailable
+        self.windowIsLocatable = windowIsLocatable
     }
 
     func bringWindowToFront() -> Bool {
         steps.append(.bringWindowToFront)
         return windowServerIsAvailable
+    }
+
+    func raiseFrontedWindow() {
+        steps.append(.raiseFrontedWindow)
+    }
+
+    func locateWindow() -> Bool {
+        steps.append(.locateWindow)
+        return windowIsLocatable
     }
 
     func raiseWindow() {

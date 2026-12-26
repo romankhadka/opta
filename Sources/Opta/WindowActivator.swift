@@ -2,57 +2,93 @@ import ApplicationServices
 import AppKit
 import CoreGraphics
 import OptaCore
+import os
 import OSLog
 
-struct WindowActivator {
-    // Bounds every synchronous accessibility call so a busy target app delays
-    // activation by at most a second instead of the multi-second system
-    // default, which would also block the next hotkey press.
-    private static let accessibilityMessagingTimeout: Float = 1.0
-
+@MainActor
+final class WindowActivator {
     private let logger = Logger.opta(category: "activation")
+    private let raiser = FrontedWindowRaiser()
 
+    /// Returns false when the window's application is gone.
     @discardableResult
     func activate(_ window: WindowSnapshot) -> Bool {
         let measurement = PerformanceMetrics.begin("WindowActivation")
         defer { PerformanceMetrics.end(measurement) }
 
-        let processIdentifier = pid_t(window.processIdentifier)
-        guard let application = NSRunningApplication(processIdentifier: processIdentifier) else {
+        let performer = SystemWindowActivationPerformer(window: window, raiser: raiser)
+        WindowActivationPlan.activate(using: performer)
+
+        if performer.applicationIsMissing {
             logger.error("missing app pid=\(window.processIdentifier, privacy: .public)")
             return false
         }
 
-        let accessibilityApplication = AXUIElementCreateApplication(processIdentifier)
-        AXUIElementSetMessagingTimeout(accessibilityApplication, Self.accessibilityMessagingTimeout)
-        let matchMeasurement = PerformanceMetrics.begin("WindowMatch")
-        let matchingWindow = findWindow(matching: window, in: accessibilityApplication)
-        PerformanceMetrics.end(matchMeasurement)
+        return true
+    }
+}
 
-        guard let accessibilityWindow = matchingWindow else {
+/// Raises windows the window server already fronted, off the main thread.
+///
+/// Raising needs the application to answer several accessibility requests, and
+/// one that is busy or hung answers none until the timeout. The window is in
+/// front by then, so nothing has to wait for it.
+private final class FrontedWindowRaiser: Sendable {
+    private let queue = DispatchQueue(label: "io.github.romankhadka.opta.raise", qos: .userInteractive)
+    private let latestRequest = OSAllocatedUnfairLock(initialState: 0)
+
+    func raise(_ window: WindowSnapshot) {
+        let request = latestRequest.withLock { request in
+            request += 1
+            return request
+        }
+
+        queue.async { [self] in
+            // A raise that waited behind a slow application would lift its
+            // window over the one the user has switched to since.
+            guard isLatest(request),
+                  let accessibilityWindow = AccessibilityWindowFinder().window(matching: window),
+                  isLatest(request) else {
+                return
+            }
+
+            AXUIElementPerformAction(accessibilityWindow, kAXRaiseAction as CFString)
+        }
+    }
+
+    private func isLatest(_ request: Int) -> Bool {
+        latestRequest.withLock { $0 == request }
+    }
+}
+
+/// Finds the accessibility element of a window in the switcher.
+private struct AccessibilityWindowFinder {
+    // Bounds every synchronous accessibility call so a busy target app delays
+    // its caller by at most a second instead of the multi-second system
+    // default.
+    private static let accessibilityMessagingTimeout: Float = 1.0
+
+    private let logger = Logger.opta(category: "activation")
+
+    func window(matching window: WindowSnapshot) -> AXUIElement? {
+        let measurement = PerformanceMetrics.begin("WindowMatch")
+        defer { PerformanceMetrics.end(measurement) }
+
+        let application = AXUIElementCreateApplication(pid_t(window.processIdentifier))
+        AXUIElementSetMessagingTimeout(application, Self.accessibilityMessagingTimeout)
+        guard let match = findWindow(matching: window, in: application) else {
+            // Error messages persist in the system log, so the title, which
+            // can name a document or a conversation, stays private.
             logger.error(
-                "no accessibility match id=\(window.id, privacy: .public) pid=\(window.processIdentifier, privacy: .public) title=\(window.displayTitle, privacy: .public)"
+                "no accessibility match id=\(window.id, privacy: .public) pid=\(window.processIdentifier, privacy: .public) title=\(window.displayTitle, privacy: .private)"
             )
-            application.activate(options: [])
-            return true
+            return nil
         }
 
         logger.debug(
             "activate match id=\(window.id, privacy: .public) pid=\(window.processIdentifier, privacy: .public) title=\(window.displayTitle, privacy: .public)"
         )
-        let focusMeasurement = PerformanceMetrics.begin("WindowFocusActions")
-        defer { PerformanceMetrics.end(focusMeasurement) }
-
-        WindowActivationPlan.activate(
-            using: AccessibilityWindowActivationPerformer(
-                windowID: window.id,
-                window: accessibilityWindow,
-                accessibilityApplication: accessibilityApplication,
-                application: application
-            )
-        )
-
-        return true
+        return match
     }
 
     private func findWindow(matching window: WindowSnapshot, in application: AXUIElement) -> AXUIElement? {
@@ -239,37 +275,64 @@ private struct AccessibilityWindowCandidate {
     let candidate: WindowActivationCandidate
 }
 
-private struct AccessibilityWindowActivationPerformer: WindowActivationPerforming {
-    let windowID: UInt32
-    let window: AXUIElement
-    let accessibilityApplication: AXUIElement
-    let application: NSRunningApplication
+@MainActor
+private final class SystemWindowActivationPerformer: @MainActor WindowActivationPerforming {
+    private let window: WindowSnapshot
+    private let raiser: FrontedWindowRaiser
+    private var accessibilityWindow: AXUIElement?
+    private(set) var applicationIsMissing = false
+
+    private var processIdentifier: pid_t {
+        pid_t(window.processIdentifier)
+    }
+
+    init(window: WindowSnapshot, raiser: FrontedWindowRaiser) {
+        self.window = window
+        self.raiser = raiser
+    }
 
     func bringWindowToFront() -> Bool {
-        WindowServerFocus.bringToFront(
-            windowID: windowID,
-            processIdentifier: application.processIdentifier
-        )
+        let measurement = PerformanceMetrics.begin("WindowFocusActions")
+        defer { PerformanceMetrics.end(measurement) }
+
+        return WindowServerFocus.bringToFront(windowID: window.id, processIdentifier: processIdentifier)
+    }
+
+    func raiseFrontedWindow() {
+        raiser.raise(window)
+    }
+
+    func locateWindow() -> Bool {
+        accessibilityWindow = AccessibilityWindowFinder().window(matching: window)
+        return accessibilityWindow != nil
     }
 
     func raiseWindow() {
-        AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+        guard let accessibilityWindow else {
+            return
+        }
+
+        AXUIElementPerformAction(accessibilityWindow, kAXRaiseAction as CFString)
     }
 
     func focusWindow() {
-        AXUIElementSetAttributeValue(
-            accessibilityApplication,
-            kAXMainWindowAttribute as CFString,
-            window
-        )
-        AXUIElementSetAttributeValue(
-            accessibilityApplication,
-            kAXFocusedWindowAttribute as CFString,
-            window
-        )
+        guard let accessibilityWindow else {
+            return
+        }
+
+        let application = AXUIElementCreateApplication(processIdentifier)
+        AXUIElementSetAttributeValue(application, kAXMainWindowAttribute as CFString, accessibilityWindow)
+        AXUIElementSetAttributeValue(application, kAXFocusedWindowAttribute as CFString, accessibilityWindow)
     }
 
     func activateApplication() {
+        // Right after any process starts or exits, this lookup can miss a
+        // running application, so only the fallback path depends on it.
+        guard let application = NSRunningApplication(processIdentifier: processIdentifier) else {
+            applicationIsMissing = true
+            return
+        }
+
         application.activate(options: [])
     }
 }

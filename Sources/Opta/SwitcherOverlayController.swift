@@ -6,6 +6,10 @@ import SwiftUI
 final class SwitcherOverlayController {
     private typealias WindowInteraction = (UInt32) -> Void
 
+    // Long enough to cover steady work across a few windows, short enough that
+    // a preview shown before its replacement lands is not hours old.
+    private static let previewRetention: Duration = .seconds(300)
+
     private let previewProvider = WindowPreviewProvider()
     private var panel: NSPanel?
     private var hostingView: NSHostingView<SwitcherOverlayView>?
@@ -32,16 +36,28 @@ final class SwitcherOverlayController {
         currentSession = session
         render(session: session)
 
-        // Only (re)capture when the window set changes, i.e. a new session is
-        // starting. Advancing the selection within a session reuses the
-        // freshly captured previews instead of restarting capture each press.
+        // Previews from the last session show at once, and captures replace
+        // them as they land. Only (re)capture when the window set changes,
+        // i.e. a new session is starting. Advancing the selection within a
+        // session reuses the captured previews instead of restarting capture
+        // each press.
         let windowIDs = session.windows.map(\.id)
         if windowIDs != refreshedWindowIDs {
             refreshedWindowIDs = windowIDs
-            refreshPreviews(for: session.windows)
+            refreshPreviews(for: session)
         }
 
         panel?.orderFrontRegardless()
+    }
+
+    /// Builds the panel and lays it out without showing it.
+    func prewarm(session: WindowCycleSession) {
+        guard panel == nil else {
+            return
+        }
+
+        render(session: session)
+        schedulePreviewCacheExpiration()
     }
 
     func update(session: WindowCycleSession) {
@@ -55,7 +71,6 @@ final class SwitcherOverlayController {
         refreshedWindowIDs = []
         previewRefreshTask?.cancel()
         previewRefreshTask = nil
-        previewProvider.cancelPendingRefreshes()
         schedulePreviewCacheExpiration()
         panel?.orderOut(nil)
     }
@@ -64,7 +79,7 @@ final class SwitcherOverlayController {
         previewCacheExpirationTask?.cancel()
         previewCacheExpirationTask = Task { @MainActor [weak self] in
             do {
-                try await Task.sleep(for: .seconds(2))
+                try await Task.sleep(for: Self.previewRetention, tolerance: .seconds(30))
             } catch {
                 return
             }
@@ -73,7 +88,7 @@ final class SwitcherOverlayController {
                 return
             }
 
-            previewProvider.invalidate()
+            previewProvider.removeAll()
             previewCacheExpirationTask = nil
         }
     }
@@ -141,19 +156,16 @@ final class SwitcherOverlayController {
         self.panel = panel
     }
 
-    private func refreshPreviews(for windows: [WindowSnapshot]) {
+    private func refreshPreviews(for session: WindowCycleSession) {
         previewRefreshTask?.cancel()
-        previewRefreshTask = Task { @MainActor [weak self, windows] in
-            guard let self else {
-                return
-            }
+        previewRefreshTask = Task { @MainActor [weak self, previewProvider] in
+            await previewProvider.refreshPreviews(for: session) {
+                guard let self, let currentSession = self.currentSession else {
+                    return
+                }
 
-            let didUpdate = await previewProvider.refreshPreviews(for: windows)
-            guard didUpdate, !Task.isCancelled, let currentSession else {
-                return
+                self.render(session: currentSession)
             }
-
-            render(session: currentSession)
         }
     }
 
@@ -181,7 +193,14 @@ final class SwitcherOverlayController {
             y: visibleFrame.midY - height / 2
         )
 
-        panel.setFrame(NSRect(origin: origin, size: NSSize(width: width, height: height)), display: true)
+        let frame = NSRect(origin: origin, size: NSSize(width: width, height: height))
+        // Every landing preview renders again. A visible panel that keeps its
+        // frame redraws with the next frame; forcing it would draw in between.
+        guard !panel.isVisible || panel.frame != frame else {
+            return
+        }
+
+        panel.setFrame(frame, display: true)
     }
 
     /// The display that shows the largest part of the window.

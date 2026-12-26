@@ -28,7 +28,7 @@ Opta is a native macOS window switcher for people who want Option-based cycling:
 - Close an app's last window and Opta focuses the window you used before it.
 - Use the menu bar item to toggle current-application cycling, focus after closing, or Launch at Login.
 
-The switcher shows live window previews when Screen Recording permission is available, then falls back to the application icon. Each tile includes the window title, application name, and app icon.
+The switcher shows live window previews when Screen Recording permission is available, then falls back to the application icon. Previews stay in memory for five minutes after the last switch, so the next one opens with every tile filled, and are never written to disk. Each tile includes the window title, application name, and app icon.
 
 ## Download
 

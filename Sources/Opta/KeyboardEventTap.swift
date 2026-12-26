@@ -1,216 +1,184 @@
 import ApplicationServices
 import OptaCore
+import os
 
-final class KeyboardEventTap: @unchecked Sendable {
-    private static let tabKeyCode: Int64 = 48
-    private static let graveKeyCode: Int64 = 50
-    private static let escapeKeyCode: Int64 = 53
+/// Captures the switcher shortcuts system-wide.
+///
+/// macOS holds every keystroke, in every application, until an active event
+/// tap has answered. The tap therefore runs on a thread of its own: on the
+/// main thread, one slow window list, capture or unresponsive application
+/// would delay the user's typing by the same amount, and after a second macOS
+/// would switch the tap off. The callback only updates a small state machine
+/// and hands the resulting command to the main thread.
+@MainActor
+final class KeyboardEventTap {
+    private let context: KeyboardEventTapContext
+    private var installation: Installation?
 
-    private let onCycleAllApplications: @MainActor @Sendable (WindowCycleDirection) -> Void
-    private let onCycleCurrentApplication: @MainActor @Sendable (WindowCycleDirection) -> Void
-    private let onCycleActiveSession: @MainActor @Sendable (WindowCycleDirection) -> Void
-    private let onModifierRelease: @MainActor @Sendable () -> Void
-    private let onCancel: @MainActor @Sendable () -> Void
-    private var eventTap: CFMachPort?
-    private var runLoopSource: CFRunLoopSource?
-    private var optionWasDown = false
-    private var shiftBackwardStepGate = ShiftBackwardStepGate()
-    // Written from the main actor, read on the event-tap callback; both run on
-    // the main run loop, so the @unchecked Sendable access is single-threaded.
-    private var sessionIsActive = false
-    private var currentApplicationShortcutEnabled = true
-
-    init(
-        onCycleAllApplications: @escaping @MainActor @Sendable (WindowCycleDirection) -> Void,
-        onCycleCurrentApplication: @escaping @MainActor @Sendable (WindowCycleDirection) -> Void,
-        onCycleActiveSession: @escaping @MainActor @Sendable (WindowCycleDirection) -> Void,
-        onModifierRelease: @escaping @MainActor @Sendable () -> Void,
-        onCancel: @escaping @MainActor @Sendable () -> Void
-    ) {
-        self.onCycleAllApplications = onCycleAllApplications
-        self.onCycleCurrentApplication = onCycleCurrentApplication
-        self.onCycleActiveSession = onCycleActiveSession
-        self.onModifierRelease = onModifierRelease
-        self.onCancel = onCancel
+    private struct Installation {
+        let port: CFMachPort
+        let runLoop: CFRunLoop
     }
 
-    /// Whether a tap is installed right now. `stop()` clears the port, so this
-    /// also reports false after a teardown.
+    /// `onCommand` receives each command with the id of the session it belongs
+    /// to, on the main thread and in the order the keys were pressed.
+    init(onCommand: @escaping @MainActor @Sendable (KeyboardShortcutCommand, Int) -> Void) {
+        context = KeyboardEventTapContext(onCommand: onCommand)
+    }
+
+    /// Whether a tap is installed right now. `stop()` clears the installation,
+    /// so this also reports false after a teardown.
     var isRunning: Bool {
-        eventTap != nil
-    }
-
-    func setSessionActive(_ active: Bool) {
-        sessionIsActive = active
+        installation != nil
     }
 
     func setCurrentApplicationShortcutEnabled(_ enabled: Bool) {
-        currentApplicationShortcutEnabled = enabled
+        context.interpreter.withLock { $0.currentApplicationShortcutEnabled = enabled }
     }
 
-    deinit {
-        stop()
+    /// Reports a session that ended without a keyboard event.
+    func endSession(_ sessionID: Int) {
+        context.interpreter.withLock { $0.endSession(sessionID) }
     }
 
     func start() -> Bool {
-        let context = Unmanaged.passUnretained(self).toOpaque()
-        guard let eventTap = CGEvent.tapCreate(
+        guard installation == nil else {
+            return true
+        }
+
+        guard let port = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
             place: .headInsertEventTap,
             options: .defaultTap,
             eventsOfInterest: KeyboardEventMask.keyboardCaptureEvents,
             callback: keyboardEventTapCallback,
-            userInfo: context
+            userInfo: Unmanaged.passUnretained(context).toOpaque()
         ) else {
             return false
         }
 
-        guard let runLoopSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, eventTap, 0) else {
+        guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0) else {
+            CFMachPortInvalidate(port)
             return false
         }
 
-        self.eventTap = eventTap
-        self.runLoopSource = runLoopSource
-
-        CFRunLoopAddSource(CFRunLoopGetMain(), runLoopSource, .commonModes)
-        CGEvent.tapEnable(tap: eventTap, enable: true)
+        context.port = port
+        let runLoop = runEventThread(source: source)
+        CGEvent.tapEnable(tap: port, enable: true)
+        installation = Installation(port: port, runLoop: runLoop)
 
         return true
     }
 
     func stop() {
-        if let runLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), runLoopSource, .commonModes)
+        guard let installation else {
+            return
         }
 
-        if let eventTap {
-            CGEvent.tapEnable(tap: eventTap, enable: false)
-        }
-
-        runLoopSource = nil
-        eventTap = nil
+        self.installation = nil
+        CGEvent.tapEnable(tap: installation.port, enable: false)
+        CFMachPortInvalidate(installation.port)
+        CFRunLoopStop(installation.runLoop)
     }
 
-    fileprivate func handle(
-        proxy: CGEventTapProxy,
-        type: CGEventType,
-        event: CGEvent
-    ) -> Unmanaged<CGEvent>? {
-        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let eventTap {
-                CGEvent.tapEnable(tap: eventTap, enable: true)
-            }
-            return Unmanaged.passUnretained(event)
+    /// Switches the tap back on when macOS disabled it. The callback already
+    /// does this when macOS tells it, so this only covers a missed notice.
+    func enableIfNeeded() {
+        guard let installation, !CGEvent.tapIsEnabled(tap: installation.port) else {
+            return
         }
 
-        if type == .flagsChanged {
-            return handleFlagsChanged(event)
-        }
-
-        guard type == .keyDown else {
-            return Unmanaged.passUnretained(event)
-        }
-
-        return handleKeyDown(event)
+        CGEvent.tapEnable(tap: installation.port, enable: true)
     }
 
-    private func handleFlagsChanged(_ event: CGEvent) -> Unmanaged<CGEvent>? {
-        let flags = event.flags
-        let optionIsDown = flags.contains(.maskAlternate)
+    /// Starts the thread that services the tap and returns its run loop.
+    private func runEventThread(source: CFRunLoopSource) -> CFRunLoop {
+        // Written once before the semaphore is signalled and read only after.
+        nonisolated(unsafe) var threadRunLoop: CFRunLoop?
+        nonisolated(unsafe) let source = source
+        let runLoopIsReady = DispatchSemaphore(value: 0)
 
-        if optionWasDown && !optionIsDown {
-            optionWasDown = false
-            shiftBackwardStepGate.reset()
-            Task { @MainActor [onModifierRelease] in
-                onModifierRelease()
+        // The thread keeps the context alive for as long as the callback can
+        // run, because the tap itself holds only an unretained pointer.
+        let thread = Thread { [context] in
+            withExtendedLifetime(context) {
+                threadRunLoop = CFRunLoopGetCurrent()
+                CFRunLoopAddSource(CFRunLoopGetCurrent(), source, .commonModes)
+                runLoopIsReady.signal()
+                CFRunLoopRun()
             }
-        } else if optionIsDown {
-            let stepsBack = shiftBackwardStepGate.shiftChanged(
-                isDown: flags.contains(.maskShift),
-                sessionIsActive: sessionIsActive
-            )
-            if stepsBack {
-                Task { @MainActor [onCycleActiveSession] in
-                    onCycleActiveSession(.backward)
-                }
-            }
-
-            optionWasDown = true
-        } else {
-            shiftBackwardStepGate.reset()
         }
+        thread.name = "Opta keyboard event tap"
+        thread.qualityOfService = .userInteractive
+        thread.start()
+        runLoopIsReady.wait()
 
-        return Unmanaged.passUnretained(event)
-    }
-
-    private func handleKeyDown(_ event: CGEvent) -> Unmanaged<CGEvent>? {
-        let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
-
-        // Escape dismisses the switcher without activating anything. Only
-        // intercept it while a session is showing so normal Escape keeps
-        // working everywhere else; this also recovers a stuck overlay if the
-        // Option-release flagsChanged event was ever missed.
-        if keyCode == Self.escapeKeyCode {
-            guard sessionIsActive else {
-                return Unmanaged.passUnretained(event)
-            }
-
-            Task { @MainActor [onCancel] in
-                onCancel()
-            }
-            return nil
-        }
-
-        let flags = event.flags
-        guard flags.contains(.maskAlternate) else {
-            return Unmanaged.passUnretained(event)
-        }
-
-        let disallowedFlags: CGEventFlags = [.maskCommand, .maskControl]
-        guard flags.intersection(disallowedFlags).isEmpty else {
-            return Unmanaged.passUnretained(event)
-        }
-
-        optionWasDown = true
-        let shiftIsDown = flags.contains(.maskShift)
-        let direction: WindowCycleDirection = shiftIsDown ? .backward : .forward
-
-        switch keyCode {
-        case Self.tabKeyCode:
-            guard shiftBackwardStepGate.cycleKeyPressed(shiftIsDown: shiftIsDown) else {
-                return nil
-            }
-
-            Task { @MainActor [onCycleAllApplications, direction] in
-                onCycleAllApplications(direction)
-            }
-            return nil
-        case Self.graveKeyCode:
-            // When disabled, let ⌥` through so the grave-accent dead key keeps
-            // working for typing à/è/ì/ò/ù.
-            guard currentApplicationShortcutEnabled else {
-                return Unmanaged.passUnretained(event)
-            }
-
-            guard shiftBackwardStepGate.cycleKeyPressed(shiftIsDown: shiftIsDown) else {
-                return nil
-            }
-
-            Task { @MainActor [onCycleCurrentApplication, direction] in
-                onCycleCurrentApplication(direction)
-            }
-            return nil
-        default:
-            return Unmanaged.passUnretained(event)
-        }
+        return threadRunLoop!
     }
 }
 
-private let keyboardEventTapCallback: CGEventTapCallBack = { proxy, type, event, userInfo in
+/// The part of the tap its callback uses, off the main thread.
+private final class KeyboardEventTapContext: @unchecked Sendable {
+    let interpreter = OSAllocatedUnfairLock(initialState: KeyboardShortcutInterpreter())
+    // Written before the event thread starts, read only on that thread.
+    var port: CFMachPort?
+    private let onCommand: @MainActor @Sendable (KeyboardShortcutCommand, Int) -> Void
+
+    init(onCommand: @escaping @MainActor @Sendable (KeyboardShortcutCommand, Int) -> Void) {
+        self.onCommand = onCommand
+    }
+
+    /// Returns whether the event must be withheld from the focused application.
+    func handle(type: CGEventType, event: CGEvent) -> Bool {
+        let response: KeyboardShortcutInterpreter.Response
+        switch type {
+        case .tapDisabledByTimeout, .tapDisabledByUserInput:
+            if let port {
+                CGEvent.tapEnable(tap: port, enable: true)
+            }
+
+            let optionIsDown = CGEventSource.flagsState(.combinedSessionState).contains(.maskAlternate)
+            response = interpreter.withLock { $0.eventsWereMissed(optionIsDown: optionIsDown) }
+        case .flagsChanged:
+            let modifiers = KeyboardShortcutModifiers(event.flags)
+            response = interpreter.withLock { $0.modifiersChanged(modifiers) }
+        case .keyDown:
+            let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
+            let modifiers = KeyboardShortcutModifiers(event.flags)
+            response = interpreter.withLock { $0.keyPressed(keyCode: keyCode, modifiers: modifiers) }
+        default:
+            return false
+        }
+
+        if let command = response.command {
+            // The main queue is first in, first out, so a release can never
+            // overtake the cycle key before it.
+            DispatchQueue.main.async { [onCommand] in
+                MainActor.assumeIsolated {
+                    onCommand(command, response.sessionID)
+                }
+            }
+        }
+
+        return response.swallowsEvent
+    }
+}
+
+private extension KeyboardShortcutModifiers {
+    init(_ flags: CGEventFlags) {
+        self = []
+        if flags.contains(.maskAlternate) { insert(.option) }
+        if flags.contains(.maskShift) { insert(.shift) }
+        if flags.contains(.maskCommand) { insert(.command) }
+        if flags.contains(.maskControl) { insert(.control) }
+    }
+}
+
+private let keyboardEventTapCallback: CGEventTapCallBack = { _, type, event, userInfo in
     guard let userInfo else {
         return Unmanaged.passUnretained(event)
     }
 
-    let eventTap = Unmanaged<KeyboardEventTap>.fromOpaque(userInfo).takeUnretainedValue()
-    return eventTap.handle(proxy: proxy, type: type, event: event)
+    let context = Unmanaged<KeyboardEventTapContext>.fromOpaque(userInfo).takeUnretainedValue()
+    return context.handle(type: type, event: event) ? nil : Unmanaged.passUnretained(event)
 }
