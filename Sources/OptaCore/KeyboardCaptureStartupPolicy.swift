@@ -25,12 +25,25 @@ public enum KeyboardCaptureStartupStep: Equatable, Sendable {
 /// shortcut that silently did nothing until they relaunched. Polling this
 /// policy keeps the tap tied to the live permission state instead.
 public struct KeyboardCaptureStartupPolicy: Sendable {
-    /// How often the caller should re-evaluate the permission state. Both
-    /// checks behind it are cheap process-local queries, so a short interval
-    /// costs little and makes a grant feel immediate.
+    /// How often the caller should re-evaluate the permission state. A short
+    /// interval makes a grant feel immediate.
     public static let pollInterval: TimeInterval = 1
 
+    /// The Accessibility check is answered inside the process, but the Input
+    /// Monitoring check is a synchronous request to the system's permission
+    /// daemon. With a working tap it only looks for a revocation, so it runs
+    /// on every tenth poll instead of waking the daemon every second.
+    static let pollsPerInputMonitoringCheck = 10
+
     public init() {}
+
+    /// Whether this poll has to ask macOS for the Input Monitoring state
+    /// instead of reusing the last answer.
+    ///
+    /// pollsSinceLastCheck - How many polls ago macOS was last asked.
+    public func shouldCheckInputMonitoring(tapIsRunning: Bool, pollsSinceLastCheck: Int) -> Bool {
+        !tapIsRunning || pollsSinceLastCheck >= Self.pollsPerInputMonitoringCheck
+    }
 
     /// Returns the next action for the current permission and tap state.
     ///

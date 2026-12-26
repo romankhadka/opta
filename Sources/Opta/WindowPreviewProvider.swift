@@ -14,94 +14,137 @@ final class WindowPreviewProvider {
     // adds pixels without adding detail.
     private static let maximumCaptureScale: CGFloat = 2
 
-    private var cachedPreviews: [UInt32: NSImage] = [:]
-    private var cachedIcons: [pid_t: NSImage] = [:]
-    private var cacheGeneration = 0
+    // ScreenCaptureKit gains nothing beyond three captures at a time: 20
+    // windows take about 400 ms with 3 or with 20 in flight, against 680 ms
+    // one by one. A short queue also leaves little to finish in vain when the
+    // switcher closes.
+    private static let maximumConcurrentCaptures = 3
+
+    /// The name guards against a process id the system reused for another app.
+    private struct IconKey: Hashable {
+        let processIdentifier: Int32
+        let applicationName: String
+
+        init(_ window: WindowSnapshot) {
+            processIdentifier = window.processIdentifier
+            applicationName = window.applicationName
+        }
+    }
+
+    // Icons of quit applications are dropped once the cache outgrows this.
+    private static let maximumIconCount = 64
+
+    private var previewCache = WindowPreviewCache<NSImage>()
+    private var cachedIcons: [IconKey: NSImage] = [:]
+    // Kept here because `SCWindow` cannot cross into the capture tasks.
+    private var shareableWindowsByID: [CGWindowID: SCWindow] = [:]
 
     func preview(for window: WindowSnapshot) -> NSImage? {
-        cachedPreviews[window.id]
+        previewCache.preview(for: window)
     }
 
     func icon(for window: WindowSnapshot) -> NSImage? {
         let measurement = PerformanceMetrics.begin("IconLookup")
         defer { PerformanceMetrics.end(measurement) }
 
-        let processIdentifier = pid_t(window.processIdentifier)
-        if let cachedIcon = cachedIcons[processIdentifier] {
+        let key = IconKey(window)
+        if let cachedIcon = cachedIcons[key] {
             return cachedIcon
         }
 
-        guard let icon = NSRunningApplication(processIdentifier: processIdentifier)?.icon else {
+        guard let icon = NSRunningApplication(processIdentifier: key.processIdentifier)?.icon else {
             return nil
         }
 
-        cachedIcons[processIdentifier] = icon
+        cachedIcons[key] = icon
         return icon
     }
 
-    func cancelPendingRefreshes() {
-        cacheGeneration += 1
-    }
-
-    func invalidate() {
-        cancelPendingRefreshes()
-        cachedPreviews.removeAll()
+    func removeAll() {
+        previewCache.removeAll()
         cachedIcons.removeAll()
+        shareableWindowsByID.removeAll()
     }
 
-    func refreshPreviews(for windows: [WindowSnapshot]) async -> Bool {
+    /// Captures the session's windows that have no current preview and calls
+    /// `onPreview` after each tile changes, so none waits for the others. A
+    /// window that cannot be captured goes back to its icon.
+    ///
+    /// Cancelling stops new captures. The few already running still finish and
+    /// are kept: their content is current, and the next session needs it.
+    func refreshPreviews(
+        for session: WindowCycleSession,
+        onPreview: @escaping @MainActor @Sendable () -> Void
+    ) async {
         let measurement = PerformanceMetrics.begin("PreviewRefresh")
         defer { PerformanceMetrics.end(measurement) }
 
-        let missingWindows = windows.filter { cachedPreviews[$0.id] == nil }
-        guard !missingWindows.isEmpty else {
-            return false
+        pruneCaches(keeping: session)
+        let windows = previewCache.windowsToCapture(in: session, now: .now)
+        guard !windows.isEmpty else {
+            return
         }
 
-        let generation = cacheGeneration
-        guard let shareableContent = try? await SCShareableContent.excludingDesktopWindows(
+        let shareableContent = try? await SCShareableContent.excludingDesktopWindows(
             true,
             onScreenWindowsOnly: true
-        ) else {
-            return false
+        )
+        // A newer refresh may own the window map by now.
+        guard !Task.isCancelled else {
+            return
         }
 
-        guard !Task.isCancelled, cacheGeneration == generation else {
-            return false
+        guard let shareableContent else {
+            windows.forEach { previewCache.remove(for: $0) }
+            onPreview()
+            return
         }
 
-        let shareableWindowsByID = Dictionary(
+        shareableWindowsByID = Dictionary(
             shareableContent.windows.map { ($0.windowID, $0) },
             uniquingKeysWith: { first, _ in first }
         )
 
-        // Start every capture before awaiting any, so ScreenCaptureKit works
-        // on all windows concurrently instead of one at a time. Each task
-        // inherits the main actor, keeping cache writes serialized while the
-        // awaits merely suspend.
-        let captureTasks = missingWindows.compactMap { window -> Task<Bool, Never>? in
-            guard let shareableWindow = shareableWindowsByID[CGWindowID(window.id)] else {
-                return nil
-            }
-
-            return Task {
-                guard let preview = try? await self.capturePreview(for: shareableWindow),
-                      !Task.isCancelled,
-                      self.cacheGeneration == generation else {
-                    return false
+        let queue = CaptureQueue(windows)
+        await withTaskGroup(of: Void.self) { group in
+            for _ in 0..<Self.maximumConcurrentCaptures {
+                group.addTask {
+                    await self.captureWindows(from: queue, onPreview: onPreview)
                 }
-
-                self.cachedPreviews[window.id] = preview
-                return true
             }
         }
+    }
 
-        var didUpdate = false
-        for task in captureTasks {
-            didUpdate = await task.value || didUpdate
+    private func captureWindows(from queue: CaptureQueue, onPreview: @MainActor @Sendable () -> Void) async {
+        while !Task.isCancelled, let window = queue.next() {
+            await capture(window)
+            if !Task.isCancelled {
+                onPreview()
+            }
+        }
+    }
+
+    private func pruneCaches(keeping session: WindowCycleSession) {
+        previewCache.prune(keeping: session)
+
+        if cachedIcons.count > Self.maximumIconCount {
+            let sessionKeys = Set(session.windows.map(IconKey.init))
+            cachedIcons = cachedIcons.filter { sessionKeys.contains($0.key) }
+        }
+    }
+
+    private func capture(_ window: WindowSnapshot) async {
+        let capturedAt = ContinuousClock.now
+        guard let shareableWindow = shareableWindowsByID[CGWindowID(window.id)],
+              let preview = try? await capturePreview(for: shareableWindow) else {
+            // After a cancellation the failure says nothing about the window.
+            if !Task.isCancelled {
+                previewCache.remove(for: window)
+            }
+            return
         }
 
-        return didUpdate
+        previewCache.store(preview, for: window, capturedAt: capturedAt)
     }
 
     private func capturePreview(for window: SCWindow) async throws -> NSImage? {
@@ -127,5 +170,19 @@ final class WindowPreviewProvider {
             configuration: configuration
         )
         return NSImage(cgImage: image, size: .zero)
+    }
+}
+
+/// The windows one refresh still has to capture, shared by its workers.
+@MainActor
+private final class CaptureQueue {
+    private var windows: ArraySlice<WindowSnapshot>
+
+    init(_ windows: [WindowSnapshot]) {
+        self.windows = windows[...]
+    }
+
+    func next() -> WindowSnapshot? {
+        windows.popFirst()
     }
 }

@@ -79,4 +79,16 @@ struct KeyboardCaptureStartupPolicyTests {
                 == .stopTap
         )
     }
+
+    @Test("a missing tap asks for the Input Monitoring state on every poll")
+    func missingTapChecksInputMonitoringEveryPoll() {
+        #expect(policy.shouldCheckInputMonitoring(tapIsRunning: false, pollsSinceLastCheck: 1))
+    }
+
+    @Test("a running tap asks for the Input Monitoring state on every tenth poll")
+    func runningTapChecksInputMonitoringRarely() {
+        #expect(!policy.shouldCheckInputMonitoring(tapIsRunning: true, pollsSinceLastCheck: 1))
+        #expect(!policy.shouldCheckInputMonitoring(tapIsRunning: true, pollsSinceLastCheck: 9))
+        #expect(policy.shouldCheckInputMonitoring(tapIsRunning: true, pollsSinceLastCheck: 10))
+    }
 }

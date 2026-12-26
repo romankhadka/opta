@@ -15,6 +15,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var keyboardCapturePollTimer: Timer?
     private var keyboardCaptureHelpWasShown = false
     private var isEvaluatingKeyboardCapture = false
+    private var inputMonitoringGranted = false
+    private var pollsSinceInputMonitoringCheck = 0
+    private var keyboardSessionID = 0
     private var focusTrackerIsRunning = false
     private let currentApplicationShortcut = CurrentApplicationShortcutController(
         store: UserDefaultsCurrentApplicationShortcutStore()
@@ -63,11 +66,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let timer = Timer(
             timeInterval: KeyboardCaptureStartupPolicy.pollInterval,
             repeats: true
-        ) { _ in
-            Task { @MainActor [weak self] in
+        ) { [weak self] _ in
+            // The timer fires on the main run loop it is added to below.
+            MainActor.assumeIsolated {
                 self?.evaluateKeyboardCapture()
             }
         }
+
+        // Lets macOS fold the wakeup into others it already has scheduled.
+        timer.tolerance = KeyboardCaptureStartupPolicy.pollInterval / 4
 
         // Common modes keep the poll alive while a menu is tracking or the
         // permission alert is up.
@@ -85,7 +92,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         isEvaluatingKeyboardCapture = true
         defer { isEvaluatingKeyboardCapture = false }
 
-        let permissionState = PermissionManager.keyboardCapturePermissionState
+        let permissionState = currentKeyboardCapturePermissionState()
         let step = keyboardCaptureStartupPolicy.step(
             permissionState: permissionState,
             tapIsRunning: keyboardEventTap?.isRunning ?? false,
@@ -99,9 +106,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             stopKeyboardCapture()
         case .showHelpAndWait:
             showKeyboardCaptureHelp(permissionState: permissionState)
-        case .wait, .idle:
+        case .idle:
+            keyboardEventTap?.enableIfNeeded()
+        case .wait:
             break
         }
+    }
+
+    private func currentKeyboardCapturePermissionState() -> KeyboardCapturePermissionState {
+        pollsSinceInputMonitoringCheck += 1
+        if keyboardCaptureStartupPolicy.shouldCheckInputMonitoring(
+            tapIsRunning: keyboardEventTap?.isRunning ?? false,
+            pollsSinceLastCheck: pollsSinceInputMonitoringCheck
+        ) {
+            inputMonitoringGranted = PermissionManager.isInputMonitoringTrusted
+            pollsSinceInputMonitoringCheck = 0
+        }
+
+        return KeyboardCapturePermissionState(
+            accessibilityGranted: PermissionManager.isAccessibilityTrusted,
+            inputMonitoringGranted: inputMonitoringGranted
+        )
     }
 
     private func startKeyboardCapture() {
@@ -125,11 +150,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Arm the help again so a later revocation is reported.
         keyboardCaptureHelpWasShown = false
         logger.info("keyboard event tap running")
+        prewarmOverlay()
     }
 
     private func stopKeyboardCapture() {
         logger.error("keyboard capture permission was revoked; tearing the tap down")
         keyboardEventTap?.stop()
+        // No key can close an open switcher any more.
+        endSession()
     }
 
     private func showKeyboardCaptureHelp(permissionState: KeyboardCapturePermissionState) {
@@ -142,22 +170,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func makeKeyboardEventTap() -> KeyboardEventTap {
-        KeyboardEventTap(
-            onCycleAllApplications: { [weak self] direction in
-                self?.cycleAllApplications(direction: direction)
-            },
-            onCycleCurrentApplication: { [weak self] direction in
-                self?.cycleCurrentApplication(direction: direction)
-            },
-            onCycleActiveSession: { [weak self] direction in
-                self?.cycleActiveSession(direction: direction)
-            },
-            onModifierRelease: { [weak self] in
-                self?.commitSelection()
-            },
-            onCancel: { [weak self] in
-                self?.cancelSelection()
-            }
+        KeyboardEventTap { [weak self] command, sessionID in
+            self?.handle(command, sessionID: sessionID)
+        }
+    }
+
+    private func handle(_ command: KeyboardShortcutCommand, sessionID: Int) {
+        // A command can still be queued when the tap is torn down. No key
+        // could close the switcher it would open.
+        guard keyboardEventTap?.isRunning == true else {
+            return
+        }
+
+        keyboardSessionID = sessionID
+
+        switch command {
+        case .cycleAllApplications(let direction):
+            cycleAllApplications(direction: direction)
+        case .cycleCurrentApplication(let direction):
+            cycleCurrentApplication(direction: direction)
+        case .cycleActiveSession(let direction):
+            cycleActiveSession(direction: direction)
+        case .commit:
+            commitSelection()
+        case .cancel:
+            cancelSelection()
+        }
+    }
+
+    /// Renders the switcher once off screen. The first window list, icon and
+    /// SwiftUI layout in a process cost several times more than later ones,
+    /// and this keeps that cost out of the user's first key press.
+    private func prewarmOverlay() {
+        overlayController.prewarm(
+            session: WindowCycleSession(windows: windowProvider.availableWindows().filter(\.isCyclable))
         )
     }
 
@@ -177,7 +223,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         defer { PerformanceMetrics.end(measurement) }
 
         guard let frontmostProcessIdentifier = NSWorkspace.shared.frontmostApplication?.processIdentifier else {
-            overlayController.hide()
+            endSession()
             return
         }
 
@@ -207,8 +253,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func show(session: WindowCycleSession) {
         guard !session.windows.isEmpty else {
-            overlayController.hide()
-            keyboardEventTap?.setSessionActive(false)
+            endSession()
             return
         }
 
@@ -222,7 +267,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.commitSelection()
             }
         )
-        keyboardEventTap?.setSessionActive(true)
+        keyboardEventTap?.sessionDidOpen(keyboardSessionID)
     }
 
     private func select(windowID: UInt32) {
@@ -234,9 +279,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func commitSelection() {
-        keyboardEventTap?.setSessionActive(false)
         let selectedWindow = coordinator.release()
-        overlayController.hide()
+        endSession()
 
         guard let selectedWindow else {
             return
@@ -251,8 +295,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func cancelSelection() {
-        keyboardEventTap?.setSessionActive(false)
+        endSession()
+    }
+
+    /// Closes the switcher everywhere. The keyboard event tap already knows
+    /// about an ending that came from a key; telling it again is harmless.
+    private func endSession() {
         coordinator.cancel()
+        keyboardEventTap?.endSession(keyboardSessionID)
         overlayController.hide()
     }
 }

@@ -16,6 +16,16 @@ import Darwin
 // resolved at runtime so a future macOS without them falls back to the public
 // activation path instead of failing to launch.
 enum WindowServerFocus {
+    private typealias MainConnectionFunction = @convention(c) () -> Int32
+    private typealias GetWindowOwnerFunction = @convention(c) (
+        Int32,
+        CGWindowID,
+        UnsafeMutablePointer<Int32>
+    ) -> CGError
+    private typealias GetConnectionPSNFunction = @convention(c) (
+        Int32,
+        UnsafeMutablePointer<ProcessSerialNumber>
+    ) -> CGError
     private typealias GetProcessForPIDFunction = @convention(c) (
         pid_t,
         UnsafeMutablePointer<ProcessSerialNumber>
@@ -29,6 +39,12 @@ enum WindowServerFocus {
         UnsafeMutablePointer<ProcessSerialNumber>,
         UnsafeMutablePointer<UInt8>
     ) -> CGError
+
+    private struct WindowOwnerFunctions {
+        let mainConnection: MainConnectionFunction
+        let getWindowOwner: GetWindowOwnerFunction
+        let getConnectionPSN: GetConnectionPSNFunction
+    }
 
     private struct Functions {
         let getProcessForPID: GetProcessForPIDFunction
@@ -59,6 +75,23 @@ enum WindowServerFocus {
         )
     }()
 
+    private static let windowOwnerFunctions: WindowOwnerFunctions? = {
+        guard
+            let skyLight = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY),
+            let mainConnection = dlsym(skyLight, "SLSMainConnectionID"),
+            let getWindowOwner = dlsym(skyLight, "SLSGetWindowOwner"),
+            let getConnectionPSN = dlsym(skyLight, "SLSGetConnectionPSN")
+        else {
+            return nil
+        }
+
+        return WindowOwnerFunctions(
+            mainConnection: unsafeBitCast(mainConnection, to: MainConnectionFunction.self),
+            getWindowOwner: unsafeBitCast(getWindowOwner, to: GetWindowOwnerFunction.self),
+            getConnectionPSN: unsafeBitCast(getConnectionPSN, to: GetConnectionPSNFunction.self)
+        )
+    }()
+
     /// Returns false when the WindowServer functions are missing or refuse the
     /// request, so the caller can fall back to public activation.
     static func bringToFront(windowID: CGWindowID, processIdentifier: pid_t) -> Bool {
@@ -66,8 +99,8 @@ enum WindowServerFocus {
             return false
         }
 
-        var processSerialNumber = ProcessSerialNumber()
-        guard functions.getProcessForPID(processIdentifier, &processSerialNumber) == noErr else {
+        guard var processSerialNumber = ownerOfWindow(windowID) ??
+            process(withIdentifier: processIdentifier, using: functions) else {
             return false
         }
 
@@ -77,6 +110,40 @@ enum WindowServerFocus {
 
         makeKeyWindow(windowID, processSerialNumber: &processSerialNumber, using: functions)
         return true
+    }
+
+    /// Asks the WindowServer which process owns the window.
+    ///
+    /// Launch Services can answer the same question from the process id, but
+    /// for a few milliseconds after any process starts or exits it reports
+    /// running applications as not found, and the switch would be lost.
+    private static func ownerOfWindow(_ windowID: CGWindowID) -> ProcessSerialNumber? {
+        guard let functions = windowOwnerFunctions else {
+            return nil
+        }
+
+        var ownerConnection: Int32 = 0
+        var processSerialNumber = ProcessSerialNumber()
+        guard
+            functions.getWindowOwner(functions.mainConnection(), windowID, &ownerConnection) == .success,
+            functions.getConnectionPSN(ownerConnection, &processSerialNumber) == .success
+        else {
+            return nil
+        }
+
+        return processSerialNumber
+    }
+
+    private static func process(
+        withIdentifier processIdentifier: pid_t,
+        using functions: Functions
+    ) -> ProcessSerialNumber? {
+        var processSerialNumber = ProcessSerialNumber()
+        guard functions.getProcessForPID(processIdentifier, &processSerialNumber) == noErr else {
+            return nil
+        }
+
+        return processSerialNumber
     }
 
     // Some applications only move key status on the event pair a click on the

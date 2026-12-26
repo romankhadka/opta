@@ -284,7 +284,8 @@ private extension Array where Element == WindowSnapshot {
     }
 }
 
-private extension WindowSnapshot {
+public extension WindowSnapshot {
+    /// Whether the switcher offers the window.
     var isCyclable: Bool {
         isOnscreen &&
             layer == 0 &&
